@@ -20,12 +20,17 @@ work="$(mktemp -d "$scratch/ssd-alerts.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 compiler=(xcrun swiftc -sdk "$sdk" -swift-version 5 -module-cache-path "${TMPDIR:-/tmp}/ssd-alerts-cache" -file-prefix-map "$PWD=.")
+appCompiler=("${compiler[@]}" -import-objc-header Sources/Wear.h)
+if [[ "$action" == test ]]; then
+    xcrun clang -isysroot "$sdk" Tests/Wear.c -framework IOKit -framework CoreFoundation -o "$work/WearTests"
+    "$work/WearTests"
+fi
 if [[ "$action" == test || "$action" == probe ]]; then
     tests=()
     for file in Sources/*.swift; do
         if [[ "$file" != Sources/App.swift ]]; then tests+=("$file"); fi
     done
-    "${compiler[@]}" -target "$(uname -m)-apple-macosx14.0" -parse-as-library "${tests[@]}" Tests/*.swift -o "$work/Tests"
+    "${appCompiler[@]}" -target "$(uname -m)-apple-macosx14.0" -parse-as-library "${tests[@]}" Tests/*.swift -o "$work/Tests"
     "$work/Tests" "$action"
     exit
 fi
@@ -40,7 +45,7 @@ plutil -lint "$app/Contents/Info.plist"
 iconutil -c icns "$work/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 for arch in arm64 x86_64; do
     echo "Building ${arch}..."
-    "${compiler[@]}" -target "$arch-apple-macosx14.0" -parse-as-library -Osize -whole-module-optimization \
+    "${appCompiler[@]}" -target "$arch-apple-macosx14.0" -parse-as-library -Osize -whole-module-optimization \
         -module-name SSDAlerts Sources/*.swift -o "$work/$arch"
 done
 exe="$app/Contents/MacOS/SSDAlerts"

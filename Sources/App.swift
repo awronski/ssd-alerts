@@ -36,13 +36,16 @@ final class SSDAlerts: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func refreshIcon() {
         let warnings = monitor.warnings
-        let unavailable = monitor.drives.isEmpty || monitor.drives.contains { !$0.available }
+        let problem = monitor.drives.first { $0.automaticProblem != nil }
+        let unavailable = problem != nil || monitor.drives.isEmpty || monitor.drives.contains { !$0.available }
         let next = IconState.resolve(warnings: warnings, unavailable: unavailable)
         if icon != next {
             icon = next
             item.button?.image = next.image()
         }
-        let message = warnings.isEmpty ? (unavailable ? "Write counter unavailable" : "SSD Alerts") :
+        let status = problem.map { "\($0.name) · \($0.automaticProblem?.message ?? "")" } ??
+            (unavailable ? "Write counter unavailable" : "SSD Alerts")
+        let message = warnings.isEmpty ? status :
             warnings.map { "\($0.driveName) · \($0.period.label) · \($0.detail)" }.joined(separator: "\n")
         item.button?.toolTip = message
         item.button?.setAccessibilityLabel(message)
@@ -52,7 +55,7 @@ final class SSDAlerts: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            if let warning = monitor.warnings.first { monitor.show(warning.driveID, period: warning.period) }
+            monitor.selectForPopover()
             present()
         }
     }

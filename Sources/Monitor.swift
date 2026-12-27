@@ -15,7 +15,7 @@ struct Warning {
 
 func formatGB(_ value: Double) -> String {
     if value > 0 && value < 0.001 { return "<0.001" }
-    return value.formatted(.number.grouping(.never).precision(.fractionLength(0...3)))
+    return value.formatted(.number.grouping(.never).precision(.fractionLength(0...(value < 0.01 ? 5 : 3))))
 }
 
 final class TrackedDrive: Identifiable {
@@ -23,7 +23,12 @@ final class TrackedDrive: Identifiable {
     var id: String { device.id }
     var name: String
     var history: History
-    var limits: Limits
+    var profile: LimitProfile
+    var limits: Limits { profile.active }
+    var automaticProblem: AutomaticProblem?
+    private var pendingEstimate: Task<AutomaticEstimate, Never>?
+    var lastCheck: Int?
+    var checking = false
     var available = false
     var storageProblem = false
     var dirty = false
@@ -34,7 +39,7 @@ final class TrackedDrive: Identifiable {
     init(_ device: Drive, storage: Storage) {
         self.device = device
         name = device.name
-        limits = device.persistent ? storage.limits(device.id) : defaultLimits
+        profile = device.persistent ? storage.profile(device.id) : LimitProfile()
         do {
             history = device.persistent ? try storage.load(device.id) : History()
         } catch {
@@ -52,6 +57,45 @@ final class TrackedDrive: Identifiable {
         }
     }
 
+    // A launch, reconnect or clock rollback makes the next check due immediately.
+    func nextAssessment(at now: Int) -> Int? {
+        guard profile.automatic != nil else { return nil }
+        guard let lastCheck, now >= lastCheck else { return now }
+        return lastCheck + Period.day.rawValue
+    }
+
+    func needsAssessment(at now: Int) -> Bool {
+        guard available, !checking, let next = nextAssessment(at: now) else { return false }
+        return now >= next
+    }
+
+    func canRetry(_ problem: AutomaticProblem?) -> Bool {
+        available && device.readWear != nil && problem?.canRetry == true
+    }
+
+    func adjustedProfile(to proposed: Limits, at time: Int) -> LimitProfile {
+        // A running incident must not lift its own threshold or rearm an alert.
+        let busy = !pending.isEmpty || !history.silenced.isEmpty ||
+            limits.contains { gigabytes(history.total($0.key)) >= $0.value * 0.9 }
+        var next = profile
+        next.adjust(to: proposed, busy: busy, at: time)
+        return next
+    }
+
+    @MainActor
+    func estimate() async -> AutomaticEstimate {
+        // Opening Settings during a scheduled check must not open a second SMART client.
+        if let pendingEstimate { return await pendingEstimate.value }
+        let device = device, history = history, trend = profile.trend
+        let task = Task.detached(priority: .utility) {
+            AutomaticEstimate(capacityGB: device.capacityGB, reading: device.readWear?(),
+                              previous: trend, history: history)
+        }
+        pendingEstimate = task
+        defer { pendingEstimate = nil }
+        return await task.value
+    }
+
     func sample(at time: Int) -> [Warning] {
         guard let bytes = device.read() else {
             available = false
@@ -59,16 +103,21 @@ final class TrackedDrive: Identifiable {
         }
         available = true
         let old = history.last
-        let prior = history.silenced
         history.record(Reading(source: device.source, time: time, counter: bytes))
+        if (old?.time ?? time) > time { retry.removeAll(); dirty = true }
+        if old?.counter != bytes || old?.source != device.source { dirty = true }
+        return dueWarnings(at: time)
+    }
+
+    // Re-evaluate the existing sample after a cut. The next poll may already
+    // be outside a short window. Keep the normal delivery and retry guards.
+    func dueWarnings(at time: Int) -> [Warning] {
+        let prior = history.silenced
         let due = history.due(limits)
+        if history.silenced != prior { dirty = true }
         if !pending.isEmpty { pending = pending.filter { due.contains($0.key) } }
-        if !retry.isEmpty { retry = retry.filter { due.contains($0.key) && time >= (old?.time ?? time) } }
+        if !retry.isEmpty { retry = retry.filter { due.contains($0.key) } }
         let crossed = due.filter { pending[$0] == nil && time >= (retry[$0] ?? 0) }
-        if old?.counter != bytes || old?.source != device.source || history.silenced != prior
-            || (old?.time ?? time) > time {
-            dirty = true
-        }
         return crossed.isEmpty ? [] : warnings.filter { crossed.contains($0.period) }
     }
 }
@@ -101,6 +150,14 @@ final class Monitor: ObservableObject {
         drives.first { $0.id == selection } ?? drives.first
     }
     var warnings: [Warning] { drives.flatMap(\.warnings) }
+
+    func selectForPopover() {
+        if let warning = warnings.first {
+            show(warning.driveID, period: warning.period)
+        } else if let problem = drives.first(where: { $0.automaticProblem != nil }) ?? drives.first(where: { !$0.available }) {
+            selection = problem.id
+        }
+    }
 
     func start() {
         observer = DriveObserver { [weak self] in self?.queueDiscovery() }
@@ -171,6 +228,66 @@ final class Monitor: ObservableObject {
             lastScan = now
         }
         sample(at: now)
+        scheduleAutomaticUpdates(at: now)
+    }
+
+    func scheduleAutomaticUpdates(at now: Int) {
+        for drive in drives where drive.needsAssessment(at: now) {
+            startAssessment(for: drive, at: now)
+        }
+    }
+
+    func retryAutomatic(for drive: TrackedDrive, at now: Int = Int(Date().timeIntervalSince1970)) {
+        guard drives.contains(where: { $0 === drive }), drive.profile.automatic != nil,
+              !drive.checking, drive.canRetry(drive.automaticProblem) else { return }
+        startAssessment(for: drive, at: now)
+    }
+
+    private func startAssessment(for drive: TrackedDrive, at now: Int) {
+        objectWillChange.send()
+        drive.checking = true
+        let previous = drive.profile, id = drive.id
+        Task { [weak self] in
+            let estimate = await drive.estimate()
+            guard drive.checking else { return } // stop() cancelled this check
+            self?.objectWillChange.send()
+            drive.checking = false
+            guard let self, self.drives.contains(where: { $0 === drive }),
+                  drive.id == id, drive.profile == previous else { return }
+            self.refreshAutomatic(estimate, for: drive, at: now)
+        }
+    }
+
+    // Saving a recovered preview with an unchanged target is a normal
+    // assessment, not a new profile: preserve the raise cap and sent alerts.
+    func applyRecovery(_ estimate: AutomaticEstimate, for drive: TrackedDrive) {
+        guard drives.contains(where: { $0 === drive }), !drive.checking,
+              drive.automaticProblem != nil || estimate.restarted,
+              estimate.limits(drive.profile.years) != nil else { return }
+        refreshAutomatic(estimate, for: drive, at: Int(Date().timeIntervalSince1970))
+    }
+
+    func refreshAutomatic(_ estimate: AutomaticEstimate, for drive: TrackedDrive, at time: Int) {
+        guard let current = drive.profile.automatic, drive.available else { return }
+        objectWillChange.send()
+        drive.lastCheck = time
+        let previous = drive.profile
+        drive.profile.trend = estimate.trend
+        if let proposed = estimate.limits(previous.years, retaining: current) {
+            drive.automaticProblem = nil
+            drive.profile = drive.adjustedProfile(to: proposed, at: time)
+            drive.profile.lastRecalculated = time
+            if current.contains(where: { (drive.limits[$0.key] ?? $0.value) < $0.value }) {
+                let alerts = drive.dueWarnings(at: time)
+                if !alerts.isEmpty { send(alerts, for: drive, at: time) }
+            }
+        } else {
+            drive.automaticProblem = estimate.problem ?? .noEstimate
+        }
+        if drive.device.persistent && drive.profile != previous {
+            storage.save(drive.profile, for: drive.id)
+        }
+        refreshIcon()
     }
 
     // Keep App Nap from delaying short rules, without preventing idle system sleep.
@@ -229,17 +346,24 @@ final class Monitor: ObservableObject {
         }
     }
 
-    func setLimits(_ limits: Limits, for drive: TrackedDrive) {
+    func setProfile(_ profile: LimitProfile, for drive: TrackedDrive) {
+        guard drives.contains(where: { $0 === drive }) else { return }
+        let limits = profile.active
         for period in Period.allCases where drive.limits[period] != limits[period] {
             drive.retry[period] = nil
             drive.pending[period] = nil
         }
         drive.history.updateLimits(from: drive.limits, to: limits)
-        drive.limits = limits
-        if drive.device.persistent { storage.save(limits, for: drive.id) }
+        drive.profile = profile
+        drive.automaticProblem = nil
+        let now = Int(Date().timeIntervalSince1970)
+        drive.lastCheck = profile.automatic == nil ? nil : now
+        drive.profile.lastRecalculated = drive.lastCheck
+        drive.profile.lastRaise = drive.lastCheck
+        if drive.device.persistent { storage.save(drive.profile, for: drive.id) }
         drive.dirty = true
         settings = false
-        poll()
+        sample(at: now)
         checkpoint(drive)
     }
 
@@ -281,6 +405,7 @@ final class Monitor: ObservableObject {
     func stop() {
         timer?.invalidate()
         refreshTask?.cancel()
+        for drive in drives { drive.checking = false }
         protectShortRules(false)
         flush()
     }

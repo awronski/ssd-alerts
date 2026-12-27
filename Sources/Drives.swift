@@ -40,6 +40,18 @@ private final class Counter {
         let stats = property(driver, "Statistics") as? [String: Any]
         return (stats?["Bytes (Write)"] as? NSNumber)?.uint64Value
     }
+
+    // Use this drive's parent, never a global controller or a reusable BSD name.
+    func wear() -> WearReading? {
+        var device: io_service_t = 0
+        guard IORegistryEntryGetParentEntry(driver, kIOServicePlane, &device) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(device) }
+        var units: UInt64 = 0
+        var warning = false, temperature = false
+        let used = readNVMeWear(device, &units, &warning, &temperature)
+        return used < 0 ? nil : WearReading(percent: Int(used), units: units, warning: warning,
+                                           temperatureWarning: temperature ? true : nil)
+    }
 }
 
 struct Drive: Identifiable {
@@ -49,6 +61,8 @@ struct Drive: Identifiable {
     let bsd: String
     let isInternal: Bool
     let read: () -> UInt64?
+    var capacityGB: Double?
+    var readWear: (() -> WearReading?)?
     var id: String { stableID ?? source }
     var persistent: Bool { stableID != nil }
 
@@ -111,7 +125,9 @@ extension Drive {
               let registry = entryID(media), let instance = entryID(driver) else { return nil }
 
         let model = (info["Product Name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
-        let size = (property(media, "Size") as? NSNumber)?.stringValue ?? ""
+        let capacity = property(media, "Size") as? NSNumber
+        let size = capacity?.stringValue ?? ""
+        capacityGB = capacity.map { $0.doubleValue / 1_000_000_000 }
         let serial = (info["Serial Number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let stable = Self.identifier(uuid: property(media, "UUID") as? String, serial: serial)
         isInternal = location == "Internal"
@@ -120,7 +136,9 @@ extension Drive {
         self.bsd = bsd
         source = localKey([bootID, String(instance), String(registry)])
         stableID = stable.map { localKey([model, size, $0]) }
-        read = Counter(driver).read
+        let counter = Counter(driver)
+        read = counter.read
+        if property(device, "NVMe SMART Capable") as? Bool == true { readWear = counter.wear }
     }
 
     static func discover() -> [Drive]? {

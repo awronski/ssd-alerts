@@ -23,61 +23,188 @@ func parseLimit(_ input: String) -> Double? {
     return n
 }
 
+// A single separator followed by three digits could be a decimal or a
+// thousands separator. Resolve it explicitly, including for pasted numbers.
+struct LimitChoice {
+    let period: Period
+    let decimal: Double
+    var thousands: Double { (decimal * 1000).rounded() }
+
+    static func first(in fields: [Period: String], confirmed: [Period: String]) -> LimitChoice? {
+        for period in Period.allCases {
+            guard let field = fields[period], confirmed[period] != field,
+                  let value = parseLimit(field), value >= 1 && value < 1000 else { continue }
+            let text = field.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = text.split(whereSeparator: { ".,٫".contains($0) })
+            if parts.count == 2, parts[0].count <= 3, parts[1].count == 3 {
+                return LimitChoice(period: period, decimal: value)
+            }
+        }
+        return nil
+    }
+}
+
+func parseLimits(_ fields: [Period: String], confirmed: [Period: String] = [:]) -> Limits? {
+    guard LimitChoice.first(in: fields, confirmed: confirmed) == nil else { return nil }
+    var result: Limits = [:]
+    for (period, field) in fields {
+        if field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+        guard let value = parseLimit(field) else { return nil }
+        result[period] = value
+    }
+    return result
+}
+
 private struct LimitsEditor: View {
     @ObservedObject var monitor: Monitor
     let drive: TrackedDrive
-    @State private var enabled: Set<Period>
+    @State private var automatic: Bool
+    @State private var estimate: AutomaticEstimate?
+    @State private var years: Double
     @State private var fields: [Period: String]
+    @State private var confirmed: [Period: String]
     @State private var login = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
 
     init(monitor: Monitor, drive: TrackedDrive) {
         self.monitor = monitor
         self.drive = drive
-        _enabled = State(initialValue: Set(drive.limits.keys))
-        _fields = State(initialValue: defaultLimits.merging(drive.limits) { _, current in current }.mapValues(formatGB))
+        _automatic = State(initialValue: drive.profile.automatic != nil)
+        _years = State(initialValue: Double(drive.profile.years))
+        let saved = drive.profile.fixed.mapValues(formatGB)
+        _fields = State(initialValue: saved)
+        _confirmed = State(initialValue: saved)
     }
 
-    private var limits: Limits {
-        var result: Limits = [:]
-        for period in enabled {
-            if let value = parseLimit(fields[period] ?? "") {
-                result[period] = value
+    private var driveInfo: String {
+        guard let gb = drive.device.capacityGB, gb > 0 else { return "Capacity unavailable" }
+        let size = gb >= 1000 ? "\(formatGB((gb / 10).rounded() / 100)) TB" : "\(formatGB(gb.rounded())) GB"
+        if automatic, let wear = estimate?.plan.wear { return "\(size) · \(wear)% wear" }
+        return size
+    }
+
+    private func save(_ limits: Limits) {
+        var profile = drive.profile
+        if automatic, let estimate {
+            if profile.automatic != nil && profile.years == Int(years) {
+                monitor.applyRecovery(estimate, for: drive)
+                monitor.settings = false
+                return
             }
+            profile.years = Int(years)
+            profile.automatic = limits
+            profile.trend = estimate.trend
+        } else {
+            profile.automatic = nil
+            profile.fixed = limits
         }
-        return result
+        monitor.setProfile(profile, for: drive)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text("Write limits").font(.headline)
+        let current = drive.profile.years == Int(years) ? drive.profile.automatic : nil
+        let calculated = drive.available ? estimate?.limits(Int(years), retaining: current) : nil
+        let limits: Limits? = {
+            guard automatic else { return parseLimits(fields, confirmed: confirmed) }
+            guard let calculated else { return nil }
+            if current != nil && (drive.automaticProblem != nil || estimate?.restarted == true) {
+                return drive.adjustedProfile(to: calculated, at: Int(Date().timeIntervalSince1970)).active
+            }
+            return current ?? calculated
+        }()
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("Write limits").font(.headline)
+                Spacer()
+                Text(driveInfo).font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("Limit mode", selection: $automatic) {
+                Text("Fixed").tag(false)
+                Text("Automatic").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
+            if automatic {
+                HStack {
+                    Text("Target life")
+                    Slider(value: $years, in: Double(LimitPlan.years.lowerBound)...Double(LimitPlan.years.upperBound), step: 1)
+                        .accessibilityLabel("Target remaining years")
+                        .accessibilityValue(years == 1 ? "1 year" : "\(Int(years)) years")
+                    Text(years == 1 ? "1 more year" : "\(Int(years)) more years")
+                        .monospacedDigit().frame(width: 94, alignment: .trailing)
+                }
+                .disabled(estimate?.problem != nil || estimate == nil)
+                .help("Estimates reserve 25% of the remaining write allowance. Not a lifespan guarantee.")
+            }
             ForEach(Period.allCases) { period in
                 HStack {
-                    Toggle(period.title, isOn: Binding(get: { enabled.contains(period) }, set: { on in
-                        if on { enabled.insert(period) } else { enabled.remove(period) }
-                    }))
+                    Text(period.title)
                     Spacer()
-                    TextField("GB", text: Binding(get: { fields[period] ?? "" },
-                                                  set: { fields[period] = $0 }))
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 105)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!enabled.contains(period))
-                        .accessibilityLabel(period.title + " in GB")
-                    Text("GB").foregroundStyle(.secondary)
-                }
+                    if automatic {
+                        let value = limits?[period] ?? drive.profile.automatic?[period]
+                        Text(value.map { formatGB($0) + " GB" } ?? "—").monospacedDigit()
+                    } else {
+                        TextField("Off", text: Binding(get: { fields[period] ?? "" }, set: {
+                            confirmed[period] = nil
+                            fields[period] = $0
+                        }))
+                            .multilineTextAlignment(.trailing).frame(width: 95).textFieldStyle(.roundedBorder)
+                            .accessibilityLabel(period.title + " in GB")
+                        Text("GB").foregroundStyle(.secondary)
+                    }
+                }.frame(minHeight: 24)
             }
-            if limits.count != enabled.count {
+            if automatic {
+                VStack(alignment: .leading, spacing: 3) {
+                    let schedule = drive.automaticSchedule(at: Int(Date().timeIntervalSince1970))
+                    if let estimate {
+                        if limits == nil {
+                            Text((!drive.available ? "Write counter unavailable." :
+                                  (estimate.problem ?? .noEstimate).message) +
+                                 (drive.profile.automatic == nil ? " Use Fixed." : " Keeping previous limits."))
+                                .foregroundStyle(warningText)
+                        } else {
+                            Text(estimate.trend.basis + (schedule == nil ? " · Updates daily" : ""))
+                        }
+                    } else {
+                        Text("Checking drive…")
+                    }
+                    if let schedule {
+                        Text(schedule).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+            } else if let choice = LimitChoice.first(in: fields, confirmed: confirmed) {
+                HStack {
+                    Text(choice.period.title + ":").foregroundStyle(warningText)
+                    Button(formatGB(choice.decimal) + " GB") {
+                        let text = formatGB(choice.decimal)
+                        fields[choice.period] = text
+                        confirmed[choice.period] = text
+                    }
+                    Text("or")
+                    Button(formatGB(choice.thousands) + " GB") {
+                        fields[choice.period] = formatGB(choice.thousands)
+                    }
+                }.font(.caption).controlSize(.small)
+            } else if limits == nil {
                 Text("Enter positive GB values with up to 3 decimal places.").font(.caption).foregroundStyle(warningText)
+            } else {
+                Text("Leave a field blank to turn that alert off.").font(.caption).foregroundStyle(.secondary)
             }
             if !drive.device.persistent {
                 Text("No unique drive ID. Settings and history apply to this connection only.").font(.caption)
             }
             HStack {
-                Button("Cancel") { monitor.settings = false }
+                if automatic && drive.canRetry(estimate?.problem) {
+                    Button("Retry") { estimate = nil }
+                        .help("Read SSD wear again without changing saved limits.")
+                } else if automatic && drive.available && estimate?.problem == .reset {
+                    Button("Restart learning") { estimate?.restartLearning() }
+                        .help("Preview a fresh capacity estimate. Only Save limits replaces the old wear trend.")
+                }
                 Spacer()
-                Button("Save limits") { monitor.setLimits(limits, for: drive) }
-                    .disabled(limits.count != enabled.count).keyboardShortcut(.defaultAction)
+                Button("Cancel") { monitor.settings = false }
+                Button("Save limits") {
+                    if let limits { save(limits) }
+                }.disabled(limits == nil || (automatic && drive.checking)).keyboardShortcut(.defaultAction)
             }
             Divider()
             Toggle("Open SSD Alerts at login", isOn: Binding(get: { login }, set: { on in
@@ -91,6 +218,12 @@ private struct LimitsEditor: View {
                 }
             }))
             if let loginMessage { Text(loginMessage).font(.caption) }
+        }
+        .onChange(of: drive.lastCheck) { estimate = nil }
+        .task(id: automatic && estimate == nil) {
+            guard automatic, estimate == nil else { return }
+            let result = await drive.estimate()
+            if !Task.isCancelled { estimate = result }
         }
     }
 }
@@ -168,6 +301,37 @@ struct Dashboard: View {
     }
 }
 
+extension TrackedDrive {
+    func automaticSchedule(at now: Int) -> String? {
+        guard let next = nextAssessment(at: now) else { return nil }
+        func stamp(_ time: Int) -> String {
+            Date(timeIntervalSince1970: TimeInterval(time)).formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        }
+        let last = profile.lastRecalculated.map(stamp) ?? "—"
+        let upcoming: String
+        if checking { upcoming = "Checking now…" }
+        else if !available { upcoming = "Next when available" }
+        else if next <= now { upcoming = "Due now" }
+        else { upcoming = (automaticProblem == nil ? "Next " : "Retry ") + stamp(next) }
+        return "Recalculated \(last)  ·  \(upcoming)"
+    }
+
+    // The compact macOS menu truncates the end, so put the disk ID first for duplicate names.
+    var dashboardName: String {
+        name == device.name ? name : "\(device.bsd) · \(device.name)"
+    }
+
+    var monitoringStatus: String? {
+        guard available else { return nil }
+        if profile.automatic != nil { return "Monitoring · \(limits.count) auto limits" }
+        switch limits.count {
+        case 0: return "Monitoring · No limits enabled"
+        case 1: return "Monitoring · 1 limit active"
+        default: return "Monitoring · \(limits.count) limits active"
+        }
+    }
+}
+
 struct Popover: View {
     @ObservedObject var monitor: Monitor
 
@@ -185,21 +349,31 @@ struct Popover: View {
                                 monitor.missingDrive = false
                                 monitor.selection = other.id
                             } label: {
-                                Label(other.name, systemImage:
+                                Label(other.dashboardName, systemImage:
                                     !other.warnings.isEmpty ? "exclamationmark.triangle.fill" :
-                                    (drive.id == other.id ? "checkmark" : "internaldrive"))
+                                    (other.automaticProblem != nil || !other.available ? "questionmark.diamond" :
+                                        (drive.id == other.id ? "checkmark" : "internaldrive")))
                             }
                         }
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: drive.device.isInternal ? "internaldrive" : "externaldrive")
-                            Text(drive.name).lineLimit(1).fontWeight(.semibold)
+                            Text(drive.dashboardName).lineLimit(1).fontWeight(.semibold)
                         }.font(.system(size: 17))
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize(horizontal: false, vertical: true)
+                    .help(drive.dashboardName)
                     .disabled(monitor.settings)
                     Spacer()
                     if !monitor.settings {
+                        if let status = drive.monitoringStatus {
+                            HStack(spacing: 5) {
+                                Circle().fill(drive.automaticProblem != nil ? Color.orange : drive.limits.isEmpty ? .gray : .green)
+                                    .frame(width: 6, height: 6).accessibilityHidden(true)
+                                Text(status).font(.caption).foregroundStyle(.secondary)
+                            }
+                            .fixedSize()
+                        }
                         Button { monitor.settings = true } label: {
                             Image(systemName: "gearshape").font(.system(size: 17))
                         }.buttonStyle(.plain).help("Settings")
@@ -225,6 +399,18 @@ struct Popover: View {
                                 .font(.caption).foregroundStyle(warningText)
                         }.buttonStyle(.plain)
                     }
+                }
+                if !monitor.settings, let problem = drive.automaticProblem {
+                    HStack {
+                        Text(problem.message + " Keeping previous limits.").foregroundStyle(warningText)
+                        if drive.canRetry(problem) {
+                            Button(drive.checking ? "Checking…" : "Retry") {
+                                monitor.retryAutomatic(for: drive)
+                            }
+                            .buttonStyle(.link).disabled(drive.checking)
+                            .help("Retry the automatic limit update for this drive.")
+                        }
+                    }.font(.caption)
                 }
                 if drive.storageProblem {
                     Text("History storage unavailable. Monitoring continues in memory.").font(.caption).foregroundStyle(.orange)
